@@ -27,7 +27,7 @@ ok()   { echo "ok - $1"; PASS=$((PASS + 1)); }
 fail() { echo "not ok - $1"; FAIL=$((FAIL + 1)); }
 skip() { echo "skip - $1"; SKIP=$((SKIP + 1)); }
 
-JS_FILES=(extension.js prefs.js albumSelection.js)
+JS_FILES=(extension.js prefs.js albumSelection.js wallpaperSize.js)
 
 # ---------------------------------------------------------------- JS syntax
 if command -v node >/dev/null 2>&1; then
@@ -116,6 +116,17 @@ if command -v shexli >/dev/null 2>&1 && command -v python3 >/dev/null 2>&1; then
     fi
 else
     skip "shexli static analysis (shexli or python3 not installed)"
+fi
+
+# ---------------------------------------------------------- wallpaper size
+if command -v gjs >/dev/null 2>&1; then
+    if gjs -m tests/test-wallpaper-size.js; then
+        PASS=$((PASS + 1))
+    else
+        FAIL=$((FAIL + 1))
+    fi
+else
+    skip "wallpaper size tests (gjs not installed)"
 fi
 
 # -------------------------------------------------------------- GTK tests
