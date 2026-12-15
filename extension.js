@@ -11,7 +11,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 import {Extension, gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
 
-import {buildSearchBodies, mergeAssets} from './peopleFilter.js';
+import {buildSearchBody, supportsSearchFilter} from './peopleFilter.js';
 
 const DEBUG = false;
 
@@ -31,6 +31,8 @@ export default class ImmichWallpaperExtension extends Extension {
         this._accessToken = null;
         this._authType = 'password';
         this._photoList = [];
+        this._searchShape = null;
+        this._peopleFilterWarningShown = false;
         this._currentIndex = 0;
         this._notificationSource = null;
         this._notificationSourceDestroyId = null;
@@ -118,6 +120,8 @@ export default class ImmichWallpaperExtension extends Extension {
         this._accessToken = null;
         this._authType = 'password';
         this._photoList = [];
+        this._searchShape = null;
+        this._peopleFilterWarningShown = false;
         this._currentIndex = 0;
         this._cacheDir = null;
         this._currentPhotoMetadata = null;
@@ -259,6 +263,7 @@ export default class ImmichWallpaperExtension extends Extension {
         this._accessToken = null;
         this._authType = 'password';
         this._photoList = [];
+        this._searchShape = null;
         this._currentIndex = 0;
         
         this._startRotation();
@@ -439,44 +444,91 @@ export default class ImmichWallpaperExtension extends Extension {
             serverUrl = serverUrl.slice(0, -1);
         }
         
-        let apiUrl = `${serverUrl}/api/search/random`;
-        let excludedPersonIds = this._settings.get_strv('excluded-person-ids');
-        
-        _log(`Immich Wallpaper: API URL: ${apiUrl}`);
-        
-        let bodies = buildSearchBodies({
-            albumId: this._settings.get_string('album-id'),
-            personIds: this._settings.get_strv('person-ids'),
-            requireAll: this._settings.get_boolean('require-all-people'),
-            excludedPersonIds,
-            size: 100,
-        });
-        
-        _log(`Immich Wallpaper: Fetching random photos with ${bodies.length} request(s)`);
-        
-        let results = new Array(bodies.length);
-        let pending = bodies.length;
-        
-        bodies.forEach((body, i) => {
-            this._searchRandom(apiUrl, body, (assets) => {
-                results[i] = assets;
-                pending--;
-                if (pending > 0)
-                    return;
-                
-                this._photoList = mergeAssets(results, excludedPersonIds);
-                _log(`Immich Wallpaper: Fetched ${this._photoList.length} photos`);
-                
-                if (this._photoList.length > 0) {
-                    this._validateCurrentIndex();
-                    callback();
-                } else {
-                    _log('Immich Wallpaper: No photos available');
-                }
-            });
+        this._getSearchShape(serverUrl, (useFilter) => {
+            this._fetchPhotoListWithShape(serverUrl, useFilter, callback);
         });
     }
 
+    // Immich v3.2+ takes the people filter as one `filter` object (the flat
+    // request shape is deprecated and removed in v4). Older servers silently
+    // ignore `filter`, so ask the server for its version once per server URL.
+    _getSearchShape(serverUrl, callback) {
+        if (this._searchShape && this._searchShape.serverUrl === serverUrl) {
+            callback(this._searchShape.useFilter);
+            return;
+        }
+        
+        let message = Soup.Message.new('GET', `${serverUrl}/api/server/version`);
+        
+        this._session.send_and_read_async(
+            message,
+            GLib.PRIORITY_DEFAULT,
+            null,
+            (session, result) => {
+                if (!this._session) {
+                    return;
+                }
+                
+                let useFilter = false;
+                try {
+                    let bytes = session.send_and_read_finish(result);
+                    if (message.get_status() === 200) {
+                        let version = JSON.parse(new TextDecoder().decode(bytes.get_data()));
+                        useFilter = supportsSearchFilter(version);
+                        // Only remember a version the server actually reported
+                        this._searchShape = {serverUrl, useFilter};
+                        _log(`Immich Wallpaper: Server version ${version.major}.${version.minor}.${version.patch}, search filter: ${useFilter}`);
+                    } else {
+                        _log(`Immich Wallpaper: Failed to get server version (status ${message.get_status()})`);
+                    }
+                } catch (e) {
+                    _log(`Immich Wallpaper: Error getting server version: ${e}`);
+                }
+                callback(useFilter);
+            }
+        );
+    }
+
+    _fetchPhotoListWithShape(serverUrl, useFilter, callback) {
+        if (!this._session) {
+            return;
+        }
+        
+        let apiUrl = `${serverUrl}/api/search/random`;
+        _log(`Immich Wallpaper: API URL: ${apiUrl}`);
+        
+        let requestBody = buildSearchBody({
+            albumId: this._settings.get_string('album-id'),
+            personIds: this._settings.get_strv('person-ids'),
+            requireAll: this._settings.get_boolean('require-all-people'),
+            excludedPersonIds: this._settings.get_strv('excluded-person-ids'),
+            size: 100,
+            useFilter,
+        });
+        
+        if (!requestBody) {
+            // Older servers ignore the people filter: fail closed instead of
+            // showing photos of people the user wants to hide.
+            _log('Immich Wallpaper: People filter needs Immich 3.2 or newer, not changing the wallpaper');
+            this._showPeopleFilterUnsupportedNotification();
+            return;
+        }
+        
+        this._searchRandom(apiUrl, requestBody, (assets) => {
+            this._photoList = assets.filter(asset => asset && asset.type === 'IMAGE');
+            _log(`Immich Wallpaper: Fetched ${this._photoList.length} photos`);
+            
+            if (this._photoList.length > 0) {
+                this._validateCurrentIndex();
+                callback();
+            } else {
+                _log('Immich Wallpaper: No photos available');
+            }
+        });
+    }
+
+    // Calls `callback` exactly once, with the assets or with [] on any error.
+    // Nothing is called after the extension is disabled.
     _searchRandom(apiUrl, requestBody, callback) {
         let message = Soup.Message.new('POST', apiUrl);
         let headers = message.get_request_headers();
@@ -493,6 +545,11 @@ export default class ImmichWallpaperExtension extends Extension {
             GLib.PRIORITY_DEFAULT,
             null,
             (session, result) => {
+                if (!this._session) {
+                    return;
+                }
+                
+                let assets = [];
                 try {
                     let bytes = session.send_and_read_finish(result);
                     let data = bytes.get_data();
@@ -501,10 +558,10 @@ export default class ImmichWallpaperExtension extends Extension {
                     if (message.get_status() === 200) {
                         let response = JSON.parse(responseText);
                         if (Array.isArray(response)) {
-                            callback(response);
-                            return;
+                            assets = response;
+                        } else {
+                            _log(`Immich Wallpaper: Unexpected response format`);
                         }
-                        _log(`Immich Wallpaper: Unexpected response format`);
                     } else {
                         _log(`Immich Wallpaper: Failed to fetch photos with status ${message.get_status()}`);
                         _log(`Immich Wallpaper: Response: ${responseText.substring(0, 200)}`);
@@ -512,7 +569,9 @@ export default class ImmichWallpaperExtension extends Extension {
                 } catch (e) {
                     _log(`Immich Wallpaper: Error fetching photos: ${e}`);
                 }
-                callback([]);
+                // Outside the try: an exception thrown by the callback must
+                // not lead to a second call with [].
+                callback(assets);
             }
         );
     }
@@ -711,6 +770,40 @@ export default class ImmichWallpaperExtension extends Extension {
         );
     }
 
+    _ensureNotificationSource() {
+        if (this._notificationSource) {
+            return;
+        }
+        
+        this._notificationSource = new MessageTray.Source({
+            title: 'Immich Wallpaper',
+            iconName: 'image-x-generic-symbolic'
+        });
+        this._notificationSourceDestroyId = this._notificationSource.connect('destroy', () => {
+            this._notificationSource = null;
+            this._notificationSourceDestroyId = null;
+        });
+        Main.messageTray.add(this._notificationSource);
+    }
+
+    // Shown once per session, not on every rotation
+    _showPeopleFilterUnsupportedNotification() {
+        if (this._peopleFilterWarningShown || !this._settings.get_boolean('show-notifications')) {
+            return;
+        }
+        this._peopleFilterWarningShown = true;
+        
+        this._ensureNotificationSource();
+        
+        let notification = new MessageTray.Notification({
+            source: this._notificationSource,
+            title: _('People Filter Not Supported'),
+            body: _('The people filter needs Immich 3.2 or newer. Update your server or clear the people filter in the settings.'),
+            isTransient: true
+        });
+        this._notificationSource.addNotification(notification);
+    }
+
     _showLocationNotification(exifInfo) {
         // Check if we have location data
         if (!exifInfo.latitude || !exifInfo.longitude) {
@@ -722,18 +815,7 @@ export default class ImmichWallpaperExtension extends Extension {
             return;
         }
         
-        // Create notification source if it doesn't exist
-        if (!this._notificationSource) {
-            this._notificationSource = new MessageTray.Source({
-                title: 'Immich Wallpaper',
-                iconName: 'image-x-generic-symbolic'
-            });
-            this._notificationSourceDestroyId = this._notificationSource.connect('destroy', () => {
-                this._notificationSource = null;
-                this._notificationSourceDestroyId = null;
-            });
-            Main.messageTray.add(this._notificationSource);
-        }
+        this._ensureNotificationSource();
         
         // Create notification
         let notification = new MessageTray.Notification({

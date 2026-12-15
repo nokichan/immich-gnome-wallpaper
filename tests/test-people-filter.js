@@ -1,6 +1,6 @@
 /* test-people-filter.js
  *
- * Unit tests for the people filter (request building and result merging).
+ * Unit tests for the people filter (request building).
  *
  * Run with:  gjs -m tests/test-people-filter.js
  *
@@ -9,7 +9,7 @@
 
 import System from 'system';
 
-import {buildSearchBodies, mergeAssets} from '../peopleFilter.js';
+import {buildSearchBody, supportsSearchFilter} from '../peopleFilter.js';
 
 let failures = 0;
 
@@ -28,67 +28,63 @@ function same(actual, expected, message) {
     ok(a === e, a === e ? message : `${message} (got ${a}, expected ${e})`);
 }
 
-const image = (id, people = []) => ({id, type: 'IMAGE', people: people.map(p => ({id: p}))});
+// ------------------------------------------------- filter shape (v3.2+)
+const f = params => buildSearchBody({useFilter: true, ...params});
 
-// ------------------------------------------------------------ request bodies
-same(buildSearchBodies(),
-    [{type: 'IMAGE', size: 100}],
-    'no filter: one plain request');
+same(f(),
+    {size: 100, filter: {type: {eq: 'IMAGE'}}},
+    'filter: no album, no people');
 
-same(buildSearchBodies({albumId: ' album-1 '}),
-    [{type: 'IMAGE', size: 100, albumIds: ['album-1']}],
-    'album id is trimmed and passed on');
+same(f({albumId: ' album-1 '}),
+    {size: 100, filter: {type: {eq: 'IMAGE'}, albumIds: {any: ['album-1']}}},
+    'filter: album id is trimmed');
 
-same(buildSearchBodies({personIds: ['a']}),
-    [{type: 'IMAGE', size: 100, personIds: ['a']}],
-    'one person: one request');
+same(f({personIds: ['a']}),
+    {size: 100, filter: {type: {eq: 'IMAGE'}, personIds: {any: ['a']}}},
+    'filter: one person');
 
-same(buildSearchBodies({personIds: ['a', 'b']}),
-    [
-        {type: 'IMAGE', size: 100, personIds: ['a']},
-        {type: 'IMAGE', size: 100, personIds: ['b']},
-    ],
-    'several people (any): one request per person');
+same(f({personIds: ['a', 'b', 'a', '']}),
+    {size: 100, filter: {type: {eq: 'IMAGE'}, personIds: {any: ['a', 'b']}}},
+    'filter: any of several people, duplicate and empty ids dropped');
 
-same(buildSearchBodies({personIds: ['a', 'b'], requireAll: true}),
-    [{type: 'IMAGE', size: 100, personIds: ['a', 'b']}],
-    'several people (all): one request with all ids');
+same(f({personIds: ['a', 'b'], requireAll: true}),
+    {size: 100, filter: {type: {eq: 'IMAGE'}, personIds: {all: ['a', 'b']}}},
+    'filter: all of several people');
 
-same(buildSearchBodies({personIds: ['a', 'a', '']}),
-    [{type: 'IMAGE', size: 100, personIds: ['a']}],
-    'duplicate and empty ids are dropped');
+same(f({excludedPersonIds: ['x']}),
+    {size: 100, filter: {type: {eq: 'IMAGE'}, personIds: {none: ['x']}}},
+    'filter: exclusions run on the server');
 
-same(buildSearchBodies({excludedPersonIds: ['x']}),
-    [{type: 'IMAGE', size: 100, withPeople: true}],
-    'exclusions request the people of each asset');
+same(f({albumId: 'album-1', personIds: ['a', 'b'], requireAll: true, excludedPersonIds: ['x']}),
+    {size: 100, filter: {type: {eq: 'IMAGE'}, albumIds: {any: ['album-1']}, personIds: {all: ['a', 'b'], none: ['x']}}},
+    'filter: album, people and exclusions combine');
 
-same(buildSearchBodies({albumId: 'album-1', personIds: ['a', 'b'], excludedPersonIds: ['x']}),
-    [
-        {type: 'IMAGE', size: 100, albumIds: ['album-1'], withPeople: true, personIds: ['a']},
-        {type: 'IMAGE', size: 100, albumIds: ['album-1'], withPeople: true, personIds: ['b']},
-    ],
-    'album, people and exclusions combine');
+// ------------------------------------------------ flat shape (< v3.2)
+same(buildSearchBody(),
+    {type: 'IMAGE', size: 100},
+    'flat: no filter, request as before');
 
-// ------------------------------------------------------------------- merging
-same(mergeAssets([[image('1'), image('2')], [image('2'), image('3')]]).map(a => a.id),
-    ['1', '2', '3'],
-    'duplicates across requests are merged');
+same(buildSearchBody({albumId: ' album-1 '}),
+    {type: 'IMAGE', size: 100, albumIds: ['album-1']},
+    'flat: album, request as before');
 
-same(mergeAssets([[image('1'), {id: '2', type: 'VIDEO'}]]).map(a => a.id),
-    ['1'],
-    'non-images are dropped');
+same(buildSearchBody({personIds: ['a']}), null,
+    'flat: people to show are not supported (fail closed)');
 
-same(mergeAssets([[image('1', ['a']), image('2', ['a', 'x']), image('3')]], ['x']).map(a => a.id),
-    ['1', '3'],
-    'photos with an excluded person are dropped');
+same(buildSearchBody({excludedPersonIds: ['x']}), null,
+    'flat: people to hide are not supported (fail closed)');
 
-same(mergeAssets([[image('1', ['x'])]]).map(a => a.id),
-    ['1'],
-    'nothing is excluded without exclusions');
+same(buildSearchBody({personIds: ['', '']}),
+    {type: 'IMAGE', size: 100},
+    'flat: only empty ids is no people filter');
 
-same(mergeAssets([[image('1')], [], undefined, null]).map(a => a.id),
-    ['1'],
-    'failed requests are ignored');
+// ------------------------------------------------------------ server version
+ok(!supportsSearchFilter({major: 3, minor: 1, patch: 9}), 'v3.1: flat shape');
+ok(supportsSearchFilter({major: 3, minor: 2, patch: 0}), 'v3.2: filter shape');
+ok(supportsSearchFilter({major: 4, minor: 0, patch: 0}), 'v4: filter shape');
+ok(!supportsSearchFilter({major: 2, minor: 9, patch: 0}), 'v2: flat shape');
+ok(!supportsSearchFilter(null), 'unknown version: flat shape');
+ok(!supportsSearchFilter({major: '3', minor: '2'}), 'malformed version: flat shape');
 
 if (failures > 0) {
     print(`FAIL: ${failures} people filter test(s) failed`);

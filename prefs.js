@@ -341,7 +341,7 @@ export default class ImmichWallpaperPreferences extends ExtensionPreferences {
         // Create a group for the people filter
         const peopleGroup = new Adw.PreferencesGroup({
             title: _('People Filter'),
-            description: _('Show or hide photos of specific people. People hidden in Immich still appear in your photos, so they are listed too.'),
+            description: _('Show or hide photos of specific people. People hidden in Immich still appear in your photos, so they are listed too. Requires Immich 3.2 or newer.'),
         });
         page.add(peopleGroup);
 

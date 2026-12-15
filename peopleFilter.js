@@ -1,21 +1,39 @@
 /* peopleFilter.js
  *
- * Builds the /api/search/random requests for the people filter and
- * post-processes their results. Kept free of GNOME Shell imports so it can
- * be unit tested with plain gjs.
+ * Builds the /api/search/random request, including the people filter.
+ * Kept free of GNOME Shell imports so it can be unit tested with plain gjs.
  *
  * Semantics follow immich-kiosk:
- *   - people:          show photos of ANY of these people. Immich treats
- *                      `personIds` as "all of these", so every person gets
- *                      its own request and the results are merged.
- *   - require all:     show only photos with ALL of these people together
- *                      (a single request with all ids).
+ *   - people:          show photos of ANY of these people.
+ *   - require all:     show only photos with ALL of these people together.
  *   - excluded people: never show photos containing one of these people.
- *                      Immich has no server-side exclusion, so assets are
- *                      requested with `withPeople` and filtered locally.
+ *
+ * Immich v3.2 and newer take a `filter` object whose `personIds` supports
+ * `any`, `all` and `none`, so the whole people filter runs on the server in
+ * a single request. The flat request shape (`type`, `albumIds`, ...) is
+ * deprecated since v3.2 and removed in v4; it is only sent to older servers,
+ * and only without a people filter: they silently ignore `filter`, which
+ * would show photos of excluded people.
  *
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
+
+/**
+ * Whether the server accepts the `filter` request shape (Immich v3.2+).
+ *
+ * @param {object} version - response of GET /api/server/version
+ * @returns {boolean}
+ */
+export function supportsSearchFilter(version) {
+    if (!version || !Number.isInteger(version.major) || !Number.isInteger(version.minor))
+        return false;
+
+    return version.major > 3 || (version.major === 3 && version.minor >= 2);
+}
+
+function uniqueIds(ids) {
+    return [...new Set((ids || []).filter(id => id))];
+}
 
 /**
  * @param {object} params
@@ -23,65 +41,46 @@
  * @param {string[]} [params.personIds] - people to show
  * @param {boolean} [params.requireAll] - require all people in one photo
  * @param {string[]} [params.excludedPersonIds] - people to hide
- * @param {number} [params.size] - assets per request
- * @returns {object[]} request bodies for POST /api/search/random
+ * @param {number} [params.size] - assets to request
+ * @param {boolean} [params.useFilter] - server supports the `filter` shape
+ * @returns {object|null} request body for POST /api/search/random, or null
+ *   when a people filter is set but the server cannot apply it
  */
-export function buildSearchBodies({
+export function buildSearchBody({
     albumId = '',
     personIds = [],
     requireAll = false,
     excludedPersonIds = [],
     size = 100,
+    useFilter = false,
 } = {}) {
-    const base = {type: 'IMAGE', size};
+    const album = (albumId || '').trim();
+    const people = uniqueIds(personIds);
+    const excluded = uniqueIds(excludedPersonIds);
 
-    if (albumId && albumId.trim() !== '')
-        base.albumIds = [albumId.trim()];
+    if (!useFilter) {
+        if (people.length > 0 || excluded.length > 0)
+            return null;
 
-    if (excludedPersonIds.length > 0)
-        base.withPeople = true;
-
-    const people = [...new Set(personIds.filter(id => id))];
-
-    if (people.length === 0)
-        return [base];
-
-    if (requireAll || people.length === 1)
-        return [{...base, personIds: people}];
-
-    return people.map(id => ({...base, personIds: [id]}));
-}
-
-/**
- * Merges the results of several searches, dropping duplicates (a photo of
- * two selected people is returned by both requests), non-images and photos
- * containing an excluded person.
- *
- * @param {Array<object[]>} results - one asset list per request
- * @param {string[]} [excludedPersonIds] - people to hide
- * @returns {object[]} assets usable as wallpapers
- */
-export function mergeAssets(results, excludedPersonIds = []) {
-    const excluded = new Set(excludedPersonIds);
-    const seen = new Set();
-    const assets = [];
-
-    for (const list of results) {
-        if (!Array.isArray(list))
-            continue;
-
-        for (const asset of list) {
-            if (!asset || asset.type !== 'IMAGE' || seen.has(asset.id))
-                continue;
-
-            const people = Array.isArray(asset.people) ? asset.people : [];
-            if (excluded.size > 0 && people.some(p => excluded.has(p.id)))
-                continue;
-
-            seen.add(asset.id);
-            assets.push(asset);
-        }
+        // The request as it was before the people filter
+        const body = {type: 'IMAGE', size};
+        if (album !== '')
+            body.albumIds = [album];
+        return body;
     }
 
-    return assets;
+    const filter = {type: {eq: 'IMAGE'}};
+
+    if (album !== '')
+        filter.albumIds = {any: [album]};
+
+    const personFilter = {};
+    if (people.length > 0)
+        personFilter[requireAll ? 'all' : 'any'] = people;
+    if (excluded.length > 0)
+        personFilter.none = excluded;
+    if (Object.keys(personFilter).length > 0)
+        filter.personIds = personFilter;
+
+    return {size, filter};
 }

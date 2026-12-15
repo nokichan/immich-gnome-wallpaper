@@ -10,7 +10,7 @@ A GNOME Shell extension that automatically sets your desktop wallpaper using pho
 - 📍 **Location display**: Shows photo location from EXIF data with clickable map link (optional)
 - 🗺️ **Map integration**: Open photo locations in OpenStreetMap or Google Maps
 - 📁 **Album selection**: Use photos from a specific album or all your albums
-- 👥 **People filter**: Only show photos of specific people, optionally all of them together, and hide photos of others (similar to [immich-kiosk](https://github.com/damongolding/immich-kiosk))
+- 👥 **People filter**: Only show photos of specific people, optionally all of them together, and hide photos of others (similar to [immich-kiosk](https://github.com/damongolding/immich-kiosk); requires Immich 3.2+)
 - 🔄 **Random rotation**: Photos are displayed in random order
 - ⏱️ **Configurable interval**: Set how often to change the wallpaper (minimum 60 seconds)
 - 🔐 **Secure authentication**: Secure connection to your Immich server using email and password
@@ -105,6 +105,7 @@ gnome-extensions prefs immich-wallpaper@nokichan.github.io
      - People hidden in Immich are listed too (marked "hidden in Immich"): hiding a person only removes them from Immich's people page, their photos are still used
      - People without a name can be added with **Add by ID**; pasting the URL of their Immich people page works too
      - The people filter can be combined with an album
+     - Requires Immich v3.2 or newer: the whole filter runs on the server in one request. On older servers the wallpaper is not changed while a people filter is set (photos of hidden people could show up otherwise)
 
 3. Save the configuration and the extension will start working automatically.
 
@@ -218,6 +219,7 @@ The extension uses the following Immich API endpoints:
 
 - `POST /api/auth/login` - Authentication (email + password)
 - `GET /api/users/me` - Validate API key
+- `GET /api/server/version` - Detect whether the server supports the search `filter` (Immich v3.2+, needed for the people filter)
 - `POST /api/search/random` - Get random photos list
 - `GET /api/albums` - Get user's albums
 - `GET /api/people` - Get user's people (for the people filter)
