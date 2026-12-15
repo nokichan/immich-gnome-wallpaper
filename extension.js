@@ -17,6 +17,12 @@ function _log(msg) {
     if (DEBUG) console.log(msg);
 }
 
+// Immich returns null coordinates for photos without GPS data. 0 is a valid
+// coordinate, so check the type instead of truthiness.
+function _hasCoordinates(exifInfo) {
+    return typeof exifInfo.latitude === 'number' && typeof exifInfo.longitude === 'number';
+}
+
 export default class ImmichWallpaperExtension extends Extension {
     enable() {
         _log('Enabling Immich Wallpaper extension');
@@ -146,7 +152,7 @@ export default class ImmichWallpaperExtension extends Extension {
         this._locationItem.connect('activate', () => {
             if (this._currentPhotoMetadata && this._currentPhotoMetadata.exifInfo) {
                 let exif = this._currentPhotoMetadata.exifInfo;
-                if (exif.latitude && exif.longitude) {
+                if (_hasCoordinates(exif)) {
                     let mapProvider = this._settings.get_string('map-provider');
                     let mapUrl = this._buildMapUrl(exif.latitude, exif.longitude, mapProvider);
                     Gio.AppInfo.launch_default_for_uri(mapUrl, null);
@@ -203,9 +209,9 @@ export default class ImmichWallpaperExtension extends Extension {
         }
         
         // Update location
-        if (metadata.exifInfo) {
+        if (metadata.exifInfo && _hasCoordinates(metadata.exifInfo)) {
             let locationText = this._buildLocationText(metadata.exifInfo);
-            if (locationText && metadata.exifInfo.latitude && metadata.exifInfo.longitude) {
+            if (locationText) {
                 this._locationItem.label.text = `📍 ${locationText}`;
                 this._locationItem.setSensitive(true);
             } else {
@@ -698,7 +704,7 @@ export default class ImmichWallpaperExtension extends Extension {
 
     _showLocationNotification(exifInfo) {
         // Check if we have location data
-        if (!exifInfo.latitude || !exifInfo.longitude) {
+        if (!_hasCoordinates(exifInfo)) {
             return;
         }
         
