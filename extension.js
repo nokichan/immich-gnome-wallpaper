@@ -12,6 +12,7 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 
 import {Extension, gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
 
+import {filesToRemove} from './cacheFiles.js';
 import {shrinkSize, targetSize} from './wallpaperSize.js';
 
 const DEBUG = false;
@@ -57,6 +58,7 @@ export default class ImmichWallpaperExtension extends Extension {
         this._currentPhotoMetadata = null;
         this._cancellable = new Gio.Cancellable();
         this._previousWallpaper = null;
+        this._changeGeneration = 0;
         
         let dir = Gio.File.new_for_path(this._cacheDir);
         if (!dir.query_exists(null)) {
@@ -540,9 +542,26 @@ export default class ImmichWallpaperExtension extends Extension {
         this._currentIndex = Math.floor(this._getRandomInRange(0, this._photoList.length));
         this._saveCurrentIndex();
         
+        // A newer change started while this one was downloading wins; it
+        // must not be overwritten, and its download must not be pruned.
+        const generation = ++this._changeGeneration;
         this._downloadPhoto(photo, (filepath) => {
+            if (filepath && generation !== this._changeGeneration) {
+                // Outdated: drop the photo unless it is the one on screen.
+                if (filepath !== this._previousWallpaper) {
+                    Gio.File.new_for_path(filepath).delete_async(GLib.PRIORITY_LOW, null,
+                        (file, result) => {
+                            try {
+                                file.delete_finish(result);
+                            } catch (e) {
+                                _log(`Immich Wallpaper: Could not remove ${filepath}: ${e}`);
+                            }
+                        });
+                }
+                return;
+            }
             if (filepath) {
-                this._setWallpaper(filepath);
+                this._setWallpaper(filepath, generation);
                 
                 // Always fetch metadata for the panel indicator
                 // and show notification if location is enabled
@@ -673,10 +692,16 @@ export default class ImmichWallpaperExtension extends Extension {
     // Size of every monitor in physical pixels. The stage view framebuffers
     // have the real pixel size with fractional and with integer scaling.
     _screens() {
-        return global.stage.peek_stage_views().map(view => {
-            const framebuffer = view.get_framebuffer();
-            return {width: framebuffer.get_width(), height: framebuffer.get_height()};
-        });
+        try {
+            return global.stage.peek_stage_views().map(view => {
+                const framebuffer = view.get_framebuffer();
+                return {width: framebuffer.get_width(), height: framebuffer.get_height()};
+            });
+        } catch (e) {
+            // No screen size means the photo is used as downloaded.
+            console.warn(`Immich Wallpaper: Could not read the monitor sizes: ${e}`);
+            return [];
+        }
     }
 
     // Area all monitors span together. Logical size times the largest scale
@@ -708,7 +733,10 @@ export default class ImmichWallpaperExtension extends Extension {
         const [format, width, height] = await _async(
             cb => GdkPixbuf.Pixbuf.get_file_info_async(downloadPath, cancellable, cb),
             (_source, result) => GdkPixbuf.Pixbuf.get_file_info_finish(result));
-        let size = format ? shrinkSize(width, height, target) : null;
+        // Only JPEG photos are shrunk: they are saved as JPEG again without
+        // losing anything they had. PNG, WebP and others may have
+        // transparency, so they are used as downloaded.
+        let size = format?.get_name() === 'jpeg' ? shrinkSize(width, height, target) : null;
         if (!size)
             return keepOriginal();
 
@@ -725,14 +753,25 @@ export default class ImmichWallpaperExtension extends Extension {
                 pixbuf = await this._loadScaled(download, size, cancellable);
             }
         }
+        const iccProfile = pixbuf.get_option('icc-profile');
         pixbuf = pixbuf.apply_embedded_orientation();
+
+        // Newer gdk-pixbuf (glycin) already converts the pixels to sRGB and
+        // has no profile here. Older versions keep the original pixels and
+        // hand out the profile, so it is written back to keep the colors.
+        const keys = ['quality'];
+        const values = ['95'];
+        if (iccProfile) {
+            keys.push('icc-profile');
+            values.push(iccProfile);
+        }
 
         const output = await _async(
             cb => Gio.File.new_for_path(filepath).replace_async(
                 null, false, Gio.FileCreateFlags.NONE, GLib.PRIORITY_DEFAULT, cancellable, cb),
             (file, result) => file.replace_finish(result));
         await _async(
-            cb => pixbuf.save_to_streamv_async(output, 'jpeg', ['quality'], ['92'], cancellable, cb),
+            cb => pixbuf.save_to_streamv_async(output, 'jpeg', keys, values, cancellable, cb),
             (_source, result) => GdkPixbuf.Pixbuf.save_to_stream_finish(result));
         await _async(
             cb => output.close_async(GLib.PRIORITY_DEFAULT, cancellable, cb),
@@ -760,39 +799,44 @@ export default class ImmichWallpaperExtension extends Extension {
     }
 
     // Only the current and the previous wallpaper are still needed; GNOME may
-    // still be fading out the previous one. Everything else is removed so the
-    // cache does not grow by one photo per change forever.
-    async _pruneCache(keep) {
+    // still be fading out the previous one. Everything else, including
+    // unfinished downloads, is removed so the cache does not grow forever.
+    // The cleanup stops as soon as another change starts, so it never removes
+    // that change's download.
+    async _pruneCache(keep, generation) {
         const cancellable = this._cancellable;
         const dir = Gio.File.new_for_path(this._cacheDir);
+        const current = () => generation === this._changeGeneration && !cancellable.is_cancelled();
         try {
             const enumerator = await _async(
                 cb => dir.enumerate_children_async('standard::name', Gio.FileQueryInfoFlags.NONE,
                     GLib.PRIORITY_LOW, cancellable, cb),
                 (source, result) => source.enumerate_children_finish(result));
+            const names = [];
             for (;;) {
                 const infos = await _async(
                     cb => enumerator.next_files_async(50, GLib.PRIORITY_LOW, cancellable, cb),
                     (source, result) => source.next_files_finish(result));
                 if (infos.length === 0)
                     break;
-                for (const info of infos) {
-                    const name = info.get_name();
-                    if (!name.endsWith('.jpg') || keep.includes(name))
-                        continue;
-                    await _async(
-                        cb => dir.get_child(name).delete_async(GLib.PRIORITY_LOW, cancellable, cb),
-                        (source, result) => source.delete_finish(result));
-                }
+                names.push(...infos.map(info => info.get_name()));
             }
             enumerator.close(null);
+
+            for (const name of filesToRemove(names, keep)) {
+                if (!current())
+                    return;
+                await _async(
+                    cb => dir.get_child(name).delete_async(GLib.PRIORITY_LOW, cancellable, cb),
+                    (source, result) => source.delete_finish(result));
+            }
         } catch (e) {
             if (!_isCancelled(e))
                 console.error(`Immich Wallpaper: Could not clean the cache: ${e}`);
         }
     }
 
-    _setWallpaper(filepath) {
+    _setWallpaper(filepath, generation) {
         if (this._wallpaperIdleId) {
             GLib.source_remove(this._wallpaperIdleId);
             this._wallpaperIdleId = null;
@@ -820,7 +864,7 @@ export default class ImmichWallpaperExtension extends Extension {
                 if (this._previousWallpaper)
                     keep.push(GLib.path_get_basename(this._previousWallpaper));
                 this._previousWallpaper = filepath;
-                this._pruneCache(keep);
+                this._pruneCache(keep, generation);
                 _log(`Immich Wallpaper: Picture options: ${pictureOptions}`);
                 _log(`Immich Wallpaper: Background color: ${backgroundColor}`);
             } catch (e) {
