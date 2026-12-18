@@ -3,7 +3,6 @@
   "description": "Sets desktop wallpaper from Immich server photos",
   "uuid": "immich-wallpaper@nokichan.github.io",
   "shell-version": [
-    "45",
     "46",
     "47",
     "48",

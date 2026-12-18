@@ -29,7 +29,7 @@
 - ✅ `package.sh` - Creates distributable .zip for GNOME Extensions
 
 ### Compatibility
-- ✅ GNOME Shell 45-49
+- ✅ GNOME Shell 46-51
 - ✅ Xorg and Wayland support
 - ✅ Modern ES6 modules syntax
 

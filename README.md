@@ -18,7 +18,7 @@ A GNOME Shell extension that automatically sets your desktop wallpaper using pho
 
 ## Requirements
 
-- GNOME Shell 45 or higher
+- GNOME Shell 46 or higher
 - A configured and accessible Immich server
 - Immich access credentials (email and password)
 
@@ -222,10 +222,18 @@ GPL-2.0-or-later
 
 Contributions are welcome. Please open an issue or pull request on the repository.
 
+Contributors are credited in the [Contributors](#contributors) section below and in the release notes when their changes are merged.
+
 ## Credits
 
 - Developed for GNOME Shell
 - Integration with [Immich](https://immich.app/) - Self-hosted photo and video backup solution
+
+## Contributors
+
+Thanks to everyone who has contributed to this project:
+
+- [inktveer](https://github.com/inktveer) — random wallpaper selection and persistent index ([#1](https://github.com/nokichan/immich-gnome-wallpaper/issues/1))
 
 ## Changelog
 

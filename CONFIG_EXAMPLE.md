@@ -43,7 +43,7 @@ The extension validates the API key by calling `/api/users/me`.
    journalctl -f -o cat /usr/bin/gnome-shell | grep -i immich
    ```
 
-5. **Compatibility**: This extension requires GNOME Shell 45+ and uses modern ES6 modules.
+5. **Compatibility**: This extension requires GNOME Shell 46+ and uses modern ES6 modules.
 
 ## Common Troubleshooting
 
