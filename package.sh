@@ -19,6 +19,7 @@ cp prefs.js "$PACKAGE_DIR/"
 cp albumSelection.js "$PACKAGE_DIR/"
 cp wallpaperSize.js "$PACKAGE_DIR/"
 cp cacheFiles.js "$PACKAGE_DIR/"
+cp gioAsync.js "$PACKAGE_DIR/"
 cp metadata.json "$PACKAGE_DIR/"
 
 # Copy schemas
