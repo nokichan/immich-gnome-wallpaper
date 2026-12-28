@@ -13,7 +13,15 @@ import * as PopupMenu from 'resource:///org/gnome/shell/ui/popupMenu.js';
 import {Extension, gettext as _} from 'resource:///org/gnome/shell/extensions/extension.js';
 
 import {filesToRemove} from './cacheFiles.js';
-import {_async, _closeAsync, _closeQuietly, _moveAsync, _writeAllBytes} from './gioAsync.js';
+import {
+    closeAsync,
+    closeQuietly,
+    deleteAsync,
+    deleteQuietly,
+    gioAsync,
+    moveAsync,
+    writeAllBytes,
+} from './gioAsync.js';
 import {shrinkSize, targetSize} from './wallpaperSize.js';
 
 const DEBUG = false;
@@ -51,6 +59,7 @@ export default class ImmichWallpaperExtension extends Extension {
         this._indicator = null;
         this._currentPhotoMetadata = null;
         this._cancellable = new Gio.Cancellable();
+        this._downloadCancellable = null;
         this._previousWallpaper = null;
         this._changeGeneration = 0;
         
@@ -102,6 +111,11 @@ export default class ImmichWallpaperExtension extends Extension {
         
         if (this._session) {
             this._session.abort();
+        }
+        
+        if (this._downloadCancellable) {
+            this._downloadCancellable.cancel();
+            this._downloadCancellable = null;
         }
         
         if (this._cancellable) {
@@ -536,22 +550,26 @@ export default class ImmichWallpaperExtension extends Extension {
         this._currentIndex = Math.floor(this._getRandomInRange(0, this._photoList.length));
         this._saveCurrentIndex();
         
+        // Cancel any in-flight wallpaper download before starting a new one so
+        // superseded transfers do not waste bandwidth or collide on cache files.
+        if (this._downloadCancellable)
+            this._downloadCancellable.cancel();
+        const downloadCancellable = new Gio.Cancellable();
+        this._downloadCancellable = downloadCancellable;
+
         // A newer change started while this one was downloading wins; it
         // must not be overwritten, and its download must not be pruned.
         const generation = ++this._changeGeneration;
-        this._downloadPhoto(photo).then((filepath) => {
+        this._downloadPhoto(photo, generation, downloadCancellable).then((filepath) => {
+            if (!this._settings || !this._cancellable || this._cancellable.is_cancelled()) {
+                if (filepath && filepath !== this._previousWallpaper)
+                    deleteQuietly(Gio.File.new_for_path(filepath));
+                return;
+            }
             if (filepath && generation !== this._changeGeneration) {
                 // Outdated: drop the photo unless it is the one on screen.
-                if (filepath !== this._previousWallpaper) {
-                    Gio.File.new_for_path(filepath).delete_async(GLib.PRIORITY_LOW, null,
-                        (file, result) => {
-                            try {
-                                file.delete_finish(result);
-                            } catch (e) {
-                                _log(`Immich Wallpaper: Could not remove ${filepath}: ${e}`);
-                            }
-                        });
-                }
+                if (filepath !== this._previousWallpaper)
+                    deleteQuietly(Gio.File.new_for_path(filepath));
                 return;
             }
             if (filepath) {
@@ -617,55 +635,15 @@ export default class ImmichWallpaperExtension extends Extension {
         }
     }
 
-    async _downloadPhoto(photo) {
-        let serverUrl = this._settings.get_string('server-url');
-        if (serverUrl.endsWith('/')) {
-            serverUrl = serverUrl.slice(0, -1);
-        }
-        let quality = this._settings.get_string('image-quality');
-        let photoUrl;
-        if (quality === 'original') {
-            photoUrl = `${serverUrl}/api/assets/${photo.id}/original`;
-        } else {
-            photoUrl = `${serverUrl}/api/assets/${photo.id}/thumbnail?size=preview`;
-        }
-
-        const session = this._session;
-        const cancellable = this._cancellable;
-        if (!session || !cancellable || cancellable.is_cancelled())
-            return null;
-
-        let message;
-        try {
-            message = Soup.Message.new('GET', photoUrl);
-            let headers = message.get_request_headers();
-            this._addAuthHeader(headers, this._accessToken);
-        } catch (e) {
-            _log(`Immich Wallpaper: Error creating download request: ${e}`);
-            return null;
-        }
-
-        const filename = `${photo.id}.jpg`;
-        const filepath = GLib.build_filenamev([this._cacheDir, filename]);
-        const downloadPath = `${filepath}.part`;
-        const deleteDownload = async () => {
-            try {
-                await _async(
-                    cb => Gio.File.new_for_path(downloadPath).delete_async(
-                        GLib.PRIORITY_LOW, null, cb),
-                    (source, result) => source.delete_finish(result));
-            } catch (e) {
-                // The file may not have been created for an HTTP error.
-            }
-        };
+    async _streamToFile(session, message, downloadFile, cancellable) {
         let input = null;
         let output = null;
-        let downloaded = false;
+        let totalBytes = 0;
 
         try {
             // send_async() finishes after the response headers arrive. Read the
             // body in chunks instead of buffering the whole photo in memory.
-            input = await _async(
+            input = await gioAsync(
                 cb => session.send_async(
                     message, GLib.PRIORITY_DEFAULT, cancellable, cb),
                 (source, result) => source.send_finish(result));
@@ -675,69 +653,119 @@ export default class ImmichWallpaperExtension extends Extension {
 
             if (message.get_status() !== 200) {
                 _log(`Immich Wallpaper: Failed to download photo with status ${message.get_status()}`);
-            } else {
-                const file = Gio.File.new_for_path(downloadPath);
-                output = await _async(
-                    cb => file.replace_async(
-                        null, false, Gio.FileCreateFlags.NONE,
-                        GLib.PRIORITY_DEFAULT, cancellable, cb),
-                    (source, result) => source.replace_finish(result));
-
-                for (;;) {
-                    const bytes = await _async(
-                        cb => input.read_bytes_async(
-                            256 * 1024, GLib.PRIORITY_DEFAULT, cancellable, cb),
-                        (source, result) => source.read_bytes_finish(result));
-                    if (bytes.get_size() === 0)
-                        break;
-                    await _writeAllBytes(output, bytes, cancellable);
-                }
-
-                await _closeAsync(output, cancellable);
-                output = null;
-                await _closeAsync(input, cancellable);
-                input = null;
-                downloaded = true;
-                _log(`Immich Wallpaper: Downloaded ${filename}`);
+                return false;
             }
+
+            output = await gioAsync(
+                cb => downloadFile.replace_async(
+                    null, false, Gio.FileCreateFlags.NONE,
+                    GLib.PRIORITY_DEFAULT, cancellable, cb),
+                (source, result) => source.replace_finish(result));
+
+            for (;;) {
+                const bytes = await gioAsync(
+                    cb => input.read_bytes_async(
+                        256 * 1024, GLib.PRIORITY_DEFAULT, cancellable, cb),
+                    (source, result) => source.read_bytes_finish(result));
+                if (bytes.get_size() === 0)
+                    break;
+                await writeAllBytes(output, bytes, cancellable);
+                totalBytes += bytes.get_size();
+            }
+
+            await closeAsync(output, cancellable);
+            output = null;
+            await closeAsync(input, cancellable);
+            input = null;
+
+            if (totalBytes === 0) {
+                _log('Immich Wallpaper: Downloaded empty photo response');
+                return false;
+            }
+
+            return true;
         } catch (e) {
-            _log(`Immich Wallpaper: Error downloading photo: ${e}`);
+            if (!_isCancelled(e))
+                _log(`Immich Wallpaper: Error downloading photo: ${e}`);
+            return false;
         } finally {
-            await _closeQuietly(output);
-            await _closeQuietly(input);
+            await closeQuietly(output);
+            await closeQuietly(input);
+        }
+    }
+
+    async _downloadPhoto(photo, generation, cancellable) {
+        const session = this._session;
+        const settings = this._settings;
+        const cacheDir = this._cacheDir;
+        if (!session || !settings || !cacheDir || !cancellable || cancellable.is_cancelled())
+            return null;
+
+        let serverUrl = settings.get_string('server-url');
+        if (serverUrl.endsWith('/')) {
+            serverUrl = serverUrl.slice(0, -1);
+        }
+        let quality = settings.get_string('image-quality');
+        let photoUrl;
+        if (quality === 'original') {
+            photoUrl = `${serverUrl}/api/assets/${photo.id}/original`;
+        } else {
+            photoUrl = `${serverUrl}/api/assets/${photo.id}/thumbnail?size=preview`;
         }
 
-        if (!downloaded) {
-            // Do not expose a partial download as a wallpaper. Cleanup uses a
-            // separate cancellable so disabling the extension still cleans up.
-            await deleteDownload();
+        let message;
+        try {
+            message = Soup.Message.new('GET', photoUrl);
+            if (!message)
+                throw new Error(`Invalid photo URL: ${photoUrl}`);
+            let headers = message.get_request_headers();
+            this._addAuthHeader(headers, this._accessToken);
+        } catch (e) {
+            _log(`Immich Wallpaper: Error creating download request: ${e}`);
             return null;
         }
 
-        // disable() may have cleared _settings while the download was in
-        // flight. Do not start image processing after cancellation.
-        if (cancellable.is_cancelled()) {
-            await deleteDownload();
+        const filename = `${photo.id}.jpg`;
+        const filepath = GLib.build_filenamev([cacheDir, filename]);
+        const downloadPath = `${filepath}.${generation}.part`;
+        const downloadFile = Gio.File.new_for_path(downloadPath);
+
+        const downloaded = await this._streamToFile(
+            session, message, downloadFile, cancellable);
+
+        if (!downloaded || cancellable.is_cancelled()) {
+            // Do not expose a partial download as a wallpaper. Cleanup uses no
+            // cancellable so cancelling or disabling still removes the file.
+            await deleteQuietly(downloadFile);
             return null;
         }
+
+        _log(`Immich Wallpaper: Downloaded ${filename}`);
 
         try {
             const path = await this._fitToScreen(downloadPath, filepath, cancellable);
-            return cancellable.is_cancelled() ? null : path;
-        } catch (e) {
-            if (_isCancelled(e) || cancellable.is_cancelled())
+            if (cancellable.is_cancelled()) {
+                await deleteQuietly(downloadFile);
                 return null;
+            }
+            return path;
+        } catch (e) {
+            if (_isCancelled(e) || cancellable.is_cancelled()) {
+                await deleteQuietly(downloadFile);
+                return null;
+            }
 
             // Fall back to the photo as downloaded, as before, but do not
             // block Shell while moving it into the cache.
             console.warn(`Immich Wallpaper: Could not shrink ${filename}: ${e}`);
             try {
-                await _moveAsync(
-                    Gio.File.new_for_path(downloadPath),
-                    Gio.File.new_for_path(filepath), cancellable);
+                await moveAsync(
+                    downloadFile, Gio.File.new_for_path(filepath), cancellable);
                 return cancellable.is_cancelled() ? null : filepath;
             } catch (moveError) {
-                console.error(`Immich Wallpaper: Could not save ${filename}: ${moveError}`);
+                await deleteQuietly(downloadFile);
+                if (!_isCancelled(moveError))
+                    console.error(`Immich Wallpaper: Could not save ${filename}: ${moveError}`);
                 return null;
             }
         }
@@ -778,12 +806,12 @@ export default class ImmichWallpaperExtension extends Extension {
     async _fitToScreen(downloadPath, filepath, cancellable) {
         const download = Gio.File.new_for_path(downloadPath);
         const keepOriginal = async () => {
-            await _moveAsync(download, Gio.File.new_for_path(filepath), cancellable);
+            await moveAsync(download, Gio.File.new_for_path(filepath), cancellable);
             return filepath;
         };
 
         const target = targetSize(this._settings.get_string('picture-options'), this._screens(), this._desktop());
-        const [format, width, height] = await _async(
+        const [format, width, height] = await gioAsync(
             cb => GdkPixbuf.Pixbuf.get_file_info_async(downloadPath, cancellable, cb),
             (_source, result) => GdkPixbuf.Pixbuf.get_file_info_finish(result));
         // Only JPEG photos are shrunk: they are saved as JPEG again without
@@ -819,40 +847,43 @@ export default class ImmichWallpaperExtension extends Extension {
             values.push(iccProfile);
         }
 
-        const output = await _async(
-            cb => Gio.File.new_for_path(filepath).replace_async(
-                null, false, Gio.FileCreateFlags.NONE, GLib.PRIORITY_DEFAULT, cancellable, cb),
-            (file, result) => file.replace_finish(result));
-        let outputClosed = false;
+        const scaledFile = Gio.File.new_for_path(`${downloadPath}.scaled.part`);
+        let output = null;
+        let moved = false;
         try {
-            await _async(
+            output = await gioAsync(
+                cb => scaledFile.replace_async(
+                    null, false, Gio.FileCreateFlags.NONE, GLib.PRIORITY_DEFAULT, cancellable, cb),
+                (file, result) => file.replace_finish(result));
+            await gioAsync(
                 cb => pixbuf.save_to_streamv_async(output, 'jpeg', keys, values, cancellable, cb),
                 (_source, result) => GdkPixbuf.Pixbuf.save_to_stream_finish(result));
-            await _closeAsync(output, cancellable);
-            outputClosed = true;
+            await closeAsync(output, cancellable);
+            output = null;
+            await moveAsync(scaledFile, Gio.File.new_for_path(filepath), cancellable);
+            moved = true;
         } finally {
-            if (!outputClosed)
-                await _closeQuietly(output);
+            await closeQuietly(output);
+            if (!moved)
+                await deleteQuietly(scaledFile);
         }
-        await _async(
-            cb => download.delete_async(GLib.PRIORITY_DEFAULT, cancellable, cb),
-            (file, result) => file.delete_finish(result));
+        await deleteQuietly(download, GLib.PRIORITY_DEFAULT);
 
         _log(`Immich Wallpaper: Scaled ${width}x${height} to ${pixbuf.get_width()}x${pixbuf.get_height()}`);
         return filepath;
     }
 
     async _loadScaled(file, size, cancellable) {
-        const stream = await _async(
+        const stream = await gioAsync(
             cb => file.read_async(GLib.PRIORITY_DEFAULT, cancellable, cb),
             (source, result) => source.read_finish(result));
         try {
-            return await _async(
+            return await gioAsync(
                 cb => GdkPixbuf.Pixbuf.new_from_stream_at_scale_async(
                     stream, size.width, size.height, true, cancellable, cb),
                 (_source, result) => GdkPixbuf.Pixbuf.new_from_stream_finish(result));
         } finally {
-            await _closeQuietly(stream);
+            await closeQuietly(stream);
         }
     }
 
@@ -866,13 +897,13 @@ export default class ImmichWallpaperExtension extends Extension {
         const dir = Gio.File.new_for_path(this._cacheDir);
         const current = () => generation === this._changeGeneration && !cancellable.is_cancelled();
         try {
-            const enumerator = await _async(
+            const enumerator = await gioAsync(
                 cb => dir.enumerate_children_async('standard::name', Gio.FileQueryInfoFlags.NONE,
                     GLib.PRIORITY_LOW, cancellable, cb),
                 (source, result) => source.enumerate_children_finish(result));
             const names = [];
             for (;;) {
-                const infos = await _async(
+                const infos = await gioAsync(
                     cb => enumerator.next_files_async(50, GLib.PRIORITY_LOW, cancellable, cb),
                     (source, result) => source.next_files_finish(result));
                 if (infos.length === 0)
@@ -884,9 +915,7 @@ export default class ImmichWallpaperExtension extends Extension {
             for (const name of filesToRemove(names, keep)) {
                 if (!current())
                     return;
-                await _async(
-                    cb => dir.get_child(name).delete_async(GLib.PRIORITY_LOW, cancellable, cb),
-                    (source, result) => source.delete_finish(result));
+                await deleteAsync(dir.get_child(name), cancellable, GLib.PRIORITY_LOW);
             }
         } catch (e) {
             if (!_isCancelled(e))

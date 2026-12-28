@@ -11,7 +11,14 @@ import System from 'system';
 import GLib from 'gi://GLib';
 import Gio from 'gi://Gio';
 
-import {_moveAsync, _writeAllBytes} from '../gioAsync.js';
+import {
+    closeQuietly,
+    deleteAsync,
+    deleteQuietly,
+    gioAsync,
+    moveAsync,
+    writeAllBytes,
+} from '../gioAsync.js';
 
 let failures = 0;
 
@@ -43,13 +50,20 @@ async function testMove() {
         source.replace_contents(
             new TextEncoder().encode('move me'), null, false,
             Gio.FileCreateFlags.NONE, null);
-        await _moveAsync(source, destination, null);
+        await moveAsync(source, destination, null);
 
-        check(!source.query_exists(null), 'move_async removes the source');
-        check(destination.query_exists(null), 'move_async creates the destination');
+        check(!source.query_exists(null), 'moveAsync removes the source');
+        check(destination.query_exists(null), 'moveAsync creates the destination');
         const [ok, contents] = destination.load_contents(null);
         check(ok && decode(new GLib.Bytes(contents)) === 'move me',
-            'move_async preserves the file contents');
+            'moveAsync preserves the file contents');
+
+        await deleteAsync(destination, null);
+        check(!destination.query_exists(null), 'deleteAsync removes an existing file');
+
+        await deleteQuietly(destination);
+        await deleteQuietly(null);
+        check(true, 'deleteQuietly ignores missing files and null');
     } finally {
         for (const file of [source, destination]) {
             if (file.query_exists(null))
@@ -78,15 +92,70 @@ async function testPartialWrites() {
         },
     };
 
-    await _writeAllBytes(output, input, null);
+    await writeAllBytes(output, input, null);
     check(chunks.join('') === 'abcdefghij',
         'writeAllBytes preserves all bytes across partial writes');
     check(chunks.length > 1, 'the partial-write test exercises multiple writes');
 }
 
+async function testErrorPaths() {
+    let rejected = false;
+    try {
+        await gioAsync(
+            cb => GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                cb(null, null);
+                return GLib.SOURCE_REMOVE;
+            }),
+            () => {
+                throw new Error('boom');
+            });
+    } catch (e) {
+        rejected = e.message === 'boom';
+    }
+    check(rejected, 'gioAsync rejects when finish throws');
+
+    let zeroWriteRejected = false;
+    const stalledOutput = {
+        write_bytes_async(_bytes, _priority, _cancellable, callback) {
+            GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                callback(stalledOutput, 0);
+                return GLib.SOURCE_REMOVE;
+            });
+        },
+        write_bytes_finish(result) {
+            return result;
+        },
+    };
+    try {
+        await writeAllBytes(
+            stalledOutput, new GLib.Bytes(new TextEncoder().encode('x')), null);
+    } catch (e) {
+        zeroWriteRejected = true;
+    }
+    check(zeroWriteRejected, 'writeAllBytes throws when zero bytes are written');
+
+    let closeAttempted = false;
+    const failingStream = {
+        close_async(_priority, _cancellable, callback) {
+            closeAttempted = true;
+            GLib.idle_add(GLib.PRIORITY_DEFAULT_IDLE, () => {
+                callback(failingStream, null);
+                return GLib.SOURCE_REMOVE;
+            });
+        },
+        close_finish() {
+            throw new Error('close failed');
+        },
+    };
+    await closeQuietly(null);
+    await closeQuietly(failingStream);
+    check(closeAttempted, 'closeQuietly swallows close errors and handles null');
+}
+
 async function main() {
     await testMove();
     await testPartialWrites();
+    await testErrorPaths();
 }
 
 const loop = GLib.MainLoop.new(null, false);
