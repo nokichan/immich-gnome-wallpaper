@@ -18,9 +18,15 @@ Use your Immich credentials to authenticate:
 ### Option 2: API Key
 You can also authenticate using an API key instead of email/password:
 1. Go to your Immich server settings
-2. Create an API key (Account > API Keys)
-3. In the extension preferences, select "API Key" as the authentication type
-4. Enter your API key
+2. Create an API key (Account > API Keys > New API Key)
+3. Select the read-only permissions the extension needs:
+   - `user.read`
+   - `asset.read`
+   - `album.read`
+   - `asset.view`
+   - `asset.download`
+4. In the extension preferences, select "API Key" as the authentication type
+5. Enter your API key (for example `YOUR_API_KEY`)
 
 The extension validates the API key by calling `/api/users/me`.
 
@@ -30,11 +36,12 @@ The extension validates the API key by calling `/api/users/me`.
 
 2. **API Endpoints Used**:
    - `POST /api/auth/login` - Authentication (password method)
-   - `GET /api/users/me` - Validate API key
-   - `GET /api/assets/random?count=100` - Get list of random photos (max 100)
-   - `GET /api/albums` - Get user's albums
-   - `GET /api/albums/{id}` - Get photos from specific album
-   - `GET /api/assets/{id}/thumbnail?size=preview` - Download photo thumbnail
+   - `GET /api/users/me` - Validate API key (`user.read`)
+   - `POST /api/search/random` - Get list of random photos (`asset.read`)
+   - `GET /api/albums` - Get user's albums (`album.read`)
+   - `GET /api/assets/{id}` - Get photo metadata (`asset.read`)
+   - `GET /api/assets/{id}/thumbnail?size=preview` - Download photo thumbnail (`asset.view`)
+   - `GET /api/assets/{id}/original` - Download original photo (`asset.download`)
 
 3. **Cache**: Photos are stored in `~/.cache/immich-wallpaper/` to avoid repeated downloads.
 

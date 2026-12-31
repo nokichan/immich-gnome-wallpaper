@@ -207,12 +207,14 @@ same suite runs on every push and pull request through GitHub Actions.
 The extension uses the following Immich API endpoints:
 
 - `POST /api/auth/login` - Authentication (email + password)
-- `GET /api/users/me` - Validate API key
-- `POST /api/search/random` - Get random photos list
-- `GET /api/albums` - Get user's albums
-- `GET /api/assets/{id}` - Get photo metadata
-- `GET /api/assets/{id}/thumbnail?size=preview` - Download photo (preview quality)
-- `GET /api/assets/{id}/original` - Download photo (original quality)
+- `GET /api/users/me` - Validate API key (`user.read`)
+- `POST /api/search/random` - Get random photos list (`asset.read`)
+- `GET /api/albums` - Get user's albums (`album.read`)
+- `GET /api/assets/{id}` - Get photo metadata (`asset.read`)
+- `GET /api/assets/{id}/thumbnail?size=preview` - Download photo (preview quality) (`asset.view`)
+- `GET /api/assets/{id}/original` - Download photo (original quality) (`asset.download`)
+
+For API key authentication, the key needs these read-only permissions: `user.read`, `asset.read`, `album.read`, `asset.view`, `asset.download`.
 
 ## License
 
@@ -234,8 +236,15 @@ Contributors are credited in the [Contributors](#contributors) section below and
 Thanks to everyone who has contributed to this project:
 
 - [inktveer](https://github.com/inktveer) — random wallpaper selection and persistent index ([#1](https://github.com/nokichan/immich-gnome-wallpaper/issues/1))
+- [TheSalaty](https://github.com/TheSalaty) — wallpaper downscaling and cache pruning, and the fix for photos without GPS data ([#15](https://github.com/nokichan/immich-gnome-wallpaper/pull/15), [#16](https://github.com/nokichan/immich-gnome-wallpaper/pull/16))
 
 ## Changelog
+
+### Version 1.7 (December 2026)
+- JPEG wallpapers are now downscaled to the screen size and old cache files are pruned, reducing memory use and keeping the cache small (#15)
+- Fixed the panel menu and notification for photos without GPS data or coordinates (#16)
+- Deprecated GNOME Shell 45 support; GNOME Shell 46–51 are supported
+- Documented the minimum API key permissions required by the extension
 
 ### Version 1.6.2 (October 2026)
 - Fixed both lifecycle warnings from the EGO review: the notification source "destroy" signal is now disconnected in `disable()`, and the wallpaper idle source is removed if it is still pending

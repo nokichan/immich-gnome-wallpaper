@@ -1,3 +1,17 @@
+# Immich Wallpaper v1.7 - Performance and bug fixes
+
+## New Features and Improvements
+
+- JPEG wallpapers are downscaled to the screen size and old cache files are pruned, reducing GNOME Shell memory use and keeping the cache small (#15)
+- Fixed the panel menu and notification for photos without GPS data or coordinates (#16)
+- API key permissions required by the extension are now documented in README and CONFIG_EXAMPLE (#13)
+
+## Compatibility
+
+- GNOME Shell 45 support has been deprecated; GNOME Shell 46–51 are supported
+
+---
+
 # Immich Wallpaper v1.3 - Immich 3.0 Compatibility
 
 ## Bug Fixes
