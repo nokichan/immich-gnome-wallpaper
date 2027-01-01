@@ -27,7 +27,7 @@ ok()   { echo "ok - $1"; PASS=$((PASS + 1)); }
 fail() { echo "not ok - $1"; FAIL=$((FAIL + 1)); }
 skip() { echo "skip - $1"; SKIP=$((SKIP + 1)); }
 
-JS_FILES=(extension.js prefs.js albumSelection.js wallpaperSize.js cacheFiles.js)
+JS_FILES=(extension.js prefs.js albumSelection.js wallpaperSize.js cacheFiles.js gioAsync.js)
 
 # ---------------------------------------------------------------- JS syntax
 if command -v node >/dev/null 2>&1; then
@@ -118,9 +118,9 @@ else
     skip "shexli static analysis (shexli or python3 not installed)"
 fi
 
-# ------------------------------------------------- wallpaper size + cache
+# ------------------------------------------------- helper regression tests
 if command -v gjs >/dev/null 2>&1; then
-    for test in tests/test-wallpaper-size.js tests/test-cache-files.js; do
+    for test in tests/test-wallpaper-size.js tests/test-cache-files.js tests/test-gio-async.js; do
         if gjs -m "$test"; then
             PASS=$((PASS + 1))
         else
@@ -128,7 +128,7 @@ if command -v gjs >/dev/null 2>&1; then
         fi
     done
 else
-    skip "wallpaper size and cache tests (gjs not installed)"
+    skip "helper regression tests (gjs not installed)"
 fi
 
 # -------------------------------------------------------------- GTK tests
